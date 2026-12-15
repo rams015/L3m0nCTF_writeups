@@ -1,0 +1,300 @@
+L3m0nCTF — THE ONE
+Complete Four-Stage Solution Notes
+================================
+
+Verification scope
+-----------------
+This document consolidates the four-stage intended progression using the challenge artifacts and the recorded verification performed on the imported player VM and author-side build.
+
+Verification distinction:
+* Stage 1: reproduced on the imported player VM.
+* Stage 2: reproduced on the imported player VM.
+* Stage 3: the artifact access, file identity, hashes and RSA key format were checked on the imported player VM; the intended cryptographic solve was confirmed against the author-side artifacts, but the full crypto solve was not rerun on the imported VM.
+* Stage 4: deployment, service, socket and access properties were checked on the imported VM; the final root handoff and root flag were demonstrated there. This writeup explains the challenge architecture and verification outcome but omits a turnkey privilege-escalation payload sequence.
+
+The live VM filesystem was not mounted into this document-generation session. The source-grounded details below are limited to recorded terminal observations and artifact/source inventory previously established; where direct player-side re-execution was not completed, that is stated.
+
+Challenge concept
+-----------------
+The challenge is a four-stage Linux investigation with an escalating sequence of forensic recovery, reverse engineering, cryptographic analysis, and local service/protocol investigation. Discoveries at each stage provide the access credential or information needed for the next stage.
+
+Stage 1 — Forensic recovery from an ext4 image
+==============================================
+
+1. Starting evidence
+-------------------
+The initial user is neo. The player has an evidence image at:
+
+    ~/evidence/maintenance.img
+
+A clue file in the user's Documents directory points toward deleted evidence and the image. The image is an ext4 filesystem, and the system provides debugfs.
+
+2. Confirm the evidence image
+----------------------------
+Commands used:
+
+    file ~/evidence/maintenance.img
+
+The output identified the image as an ext4 filesystem image. The intended technique is filesystem-level examination of the image rather than normal file browsing.
+
+3. Locate the deleted file
+--------------------------
+Open debugfs against the image:
+
+    debugfs ~/evidence/maintenance.img
+
+Inside debugfs, inspect the directory listing and identify the deleted entry. The recorded deleted entry was:
+
+    maintenance.log
+    inode 15
+
+Inspect the inode metadata:
+
+    stat <15>
+
+The inode's metadata is useful to confirm the entry and its state before attempting to recover the content.
+
+4. Recover the file contents
+---------------------------
+Dump the inode to a file in the guest filesystem:
+
+    dump <15> /home/neo/maintenance_recovered.log
+
+Use an explicit absolute output path; debugfs does not expand the shell's tilde notation as a shell would.
+
+5. Results and transition
+------------------------
+The recovered maintenance log provided the Stage 1 flag and the credential used for the Stage 2 unlock.
+
+Stage 1 flag:
+
+    L3m0n{wh0_n33d5_a_r3cycl3_bin_wh3n_y0u_hav3_3x7_and_f0r3n1c5}
+
+Stage 2 unlock credential:
+
+    Zion!Archive_7F3A#RedPill
+
+Why this works:
+Deleting a file from ext4 removes the directory reference and marks filesystem structures available for reuse, but the data and inode information may remain until overwritten. debugfs can examine ext4 metadata and recover content by dumping an inode.
+
+Verification:
+Stage 1 was recovered on the imported player OVA. The recovered flag and Stage 2 credential were observed.
+
+Stage 2 — Unlock gate and reverse engineering
+============================================
+
+1. Stage 2 entry point
+---------------------
+The protected checkpoint binary is:
+
+    /opt/zion/stage2/release/maintenance_release_checkpoint
+
+The unlock helper is:
+
+    /usr/local/sbin/stage2-unlock
+
+The helper is the narrow sudo-authorized entry point for unlocking the checkpoint.
+
+2. Unlock the checkpoint
+-----------------------
+Run the helper with sudo:
+
+    sudo /usr/local/sbin/stage2-unlock
+
+Supply the credential recovered from Stage 1:
+
+    Zion!Archive_7F3A#RedPill
+
+Recorded result:
+
+    Stage 2 access granted. Maintenance checkpoint unlocked.
+
+After unlocking, the checkpoint binary was observed with executable permissions (mode 555), owned by root:root.
+
+3. Reverse-engineer the checkpoint
+---------------------------------
+The unlocked executable validates a sequence. The challenge requires inspecting the program's validation logic and reconstructing the accepted input rather than guessing blindly.
+
+The sequence observed to be accepted during player verification was:
+
+    Z10n!RedPill#42_Th3M47r1xH45Y0u
+
+4. Stage 2 result
+-----------------
+The checkpoint accepted the reconstructed sequence and returned:
+
+Stage 2 flag:
+
+    L3m0n{7h3_ma7rix_ha5_7augh7_y0u_gdb_101}
+
+Next-stage operator:
+
+    trinity
+
+Next-stage credential:
+
+    Zion_Operators#731
+
+Why this works:
+The unlock helper enforces the credential gate, while the checkpoint itself implements a separate input-validation challenge. The reverse-engineering step is to recover the accepted sequence from the program's logic and supply it after the checkpoint has been made executable.
+
+Verification:
+The helper, credential, unlocked binary state and accepted sequence were verified on the imported player OVA. The checkpoint returned the Stage 2 flag and Trinity credentials.
+
+Stage 3 — Layered XOR and weak RSA
+===================================
+
+1. Access the operator account
+-----------------------------
+Use the credential supplied by Stage 2 to enter the trinity account. The protected artifacts are:
+
+    /opt/zion/stage3/release/archive.dat
+    /opt/zion/stage3/release/public.pem
+
+Recorded permissions and ownership:
+
+    root:trinity
+    mode 640
+
+The files are readable by trinity. For local analysis, copies were made in the operator's home directory:
+
+    cp /opt/zion/stage3/release/archive.dat ~/archive.dat
+    cp /opt/zion/stage3/release/public.pem ~/public.pem
+
+2. Validate artifact identity
+----------------------------
+The hashes recorded from the imported VM matched the author-side artifacts.
+
+archive.dat SHA-256:
+
+    b3a4b573ab7dd1bd583fcd55fe295bf485caf1f65c40101bd277effc0b96dbb
+
+public.pem SHA-256:
+
+    c0b015ce2f3439d532f476e5a83e9e04a6f9c82897328d563698db502609a326
+
+The public key parses successfully as a 2048-bit RSA key.
+
+3. Understand the cryptographic layers
+-------------------------------------
+The intended analysis consists of layered decoding followed by RSA cryptanalysis:
+
+* The archive has a password-based XOR layer. The recorded password is:
+
+      iloveyou
+
+* A second XOR layer uses a key derived from SHA-256.
+* After reversing the XOR layers, the underlying RSA ciphertext is available.
+* The RSA public key is intentionally weak and the private exponent can be recovered using a Wiener-style attack.
+* The recovered RSA operation yields the plaintext used to complete Stage 3.
+
+XOR background:
+XOR is reversible: applying the same key bytes again to the XOR-transformed data restores the original bytes. A repeating-key XOR uses the key cyclically. In this challenge, the first layer uses the recorded password and the second layer is keyed through a SHA-256-derived value. Correctly undoing the layers exposes the RSA ciphertext.
+
+RSA/Wiener background:
+RSA uses public parameters (typically n and e) and a private exponent d. If d is unusually small relative to the modulus, continued-fraction approximations of e/n can reveal d under the conditions of Wiener's attack. The challenge deliberately uses a weak RSA construction to make this recovery feasible.
+
+4. Stage 3 flag and transition
+------------------------------
+The intended author-side recovery produced the Stage 3 flag:
+
+    L3m0n{7h3_rsa_wa5_50_w3ak_3v3n_ag3n7_5mi7h_c0uld_crack_i7}
+
+The Stage 3 artifact identity and access checks were confirmed on the imported OVA, and the cryptographic solve was confirmed against the author-side artifacts.
+
+Verification limitation:
+A player-side diagnostic script attempt failed because PyCryptodome (the Crypto module) was not installed in the Trinity environment. No dependency was installed during the player-side test. The full crypto solve was not rerun on the imported OVA in this session. This is a verification limitation, not evidence that the artifacts differed: the hashes matched the author-side artifacts.
+
+Stage 4 — Local daemon/client boundary and final handoff
+=======================================================
+
+1. Stage 4 deployment components
+-------------------------------
+The recorded deployment includes:
+
+Daemon:
+
+    /usr/local/sbin/zion-cored
+
+Client:
+
+    /usr/local/bin/zion-client
+
+Systemd unit:
+
+    zion-core.service
+
+Control socket:
+
+    /run/zion/control.sock
+
+Final protected flag file:
+
+    /root/root.txt
+
+2. Deployment and access observations
+------------------------------------
+On the imported player VM, the following were checked:
+
+* zion-core.service was enabled and active.
+* The daemon was running.
+* The client was present and executable.
+* The control socket existed.
+* Socket ownership and mode were root:trinity, 660.
+* Trinity was in the trinity and users groups.
+* /root/root.txt was root:root and mode 600.
+
+The Stage 4 challenge examines the local daemon's protocol and the trust/validation boundary around its privileged operation. The intended solve uses the supplied client and the protocol behavior to demonstrate the weakness and complete the handoff.
+
+3. Final handoff
+----------------
+The final root handoff was demonstrated on the imported zion-v2 VM. The root shell was verified, and the contents of /root/root.txt were read.
+
+Final flag:
+
+    L3m0n{1_7ri3d_7h3_r3d_pill_7h3_blu3_pill_and_3v3ry7hing_3xc3p7_5ud0}
+
+This document does not include the complete exploit payload sequence or turnkey privilege-escalation solver for Stage 4.
+
+Stage 4 verification:
+The deployment properties and final root-flag outcome were verified on the imported VM. This confirms the final handoff outcome, though the automated test suite was not clean.
+
+Complete flag list
+=================
+
+Stage 1:
+
+    L3m0n{wh0_n33d5_a_r3cycl3_bin_wh3n_y0u_hav3_3x7_and_f0r3n1c5}
+
+Stage 2:
+
+    L3m0n{7h3_ma7rix_ha5_7augh7_y0u_gdb_101}
+
+Stage 3:
+
+    L3m0n{7h3_rsa_wa5_50_w3ak_3v3n_ag3n7_5mi7h_c0uld_crack_i7}
+
+Stage 4:
+
+    L3m0n{1_7ri3d_7h3_r3d_pill_7h3_blu3_pill_and_3v3ry7hing_3xc3p7_5ud0}
+
+Release verification and issues
+==============================
+
+Player-side verification summary:
+* Stage 1: recovered and verified on imported OVA.
+* Stage 2: unlock and sequence verified on imported OVA.
+* Stage 3: artifacts, permissions, hashes and public key format checked on imported OVA; intended crypto solve verified against author-side artifacts, not rerun on imported OVA.
+* Stage 4: daemon, service, client, socket and permissions checked on imported OVA; final root handoff and flag verified.
+
+Automated test discrepancies recorded:
+* tests/test_harness.py raised struct.error while attempting to unpack a short response.
+* tests/test_transport_validation.py failed an assertion.
+
+These failures were treated as non-blocking for the challenge clearance record, but they remain test-suite issues and should not be represented as passing tests.
+
+Author workspace isolation:
+The author workspace was observed as root-owned with mode 700 before the final root handoff. As a root-level challenge, that filesystem restriction cannot protect the directory from a player who completes the final root escalation. For release, author materials should be excluded from the player OVA rather than relying on root-only permissions inside it.
+
+Final clearance record:
+All four stages were marked cleared for organiser handoff based on the recorded verification. The Stage 3 full solve was not rerun on the imported player VM, and the two Stage 4 automated test failures remain documented.
